@@ -1,7 +1,7 @@
-//#include <stdio.h>
-//#include <sys/types.h>
-//#include <stdbool.h>
-//#include <stddef.h>
+// #include <stdio.h>
+// #include <sys/types.h>
+// #include <stdbool.h>
+// #include <stddef.h>
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/atomic.h>
@@ -33,16 +33,16 @@
 #define SEND_BUFFER_SIZE 256  // 設定傳出去的大小(snprintf)
 #define PATH_SIZE 256         // 存放檔案路徑 array 大小
 #define CRLF "\r\n"
-#define MAX_KVEC 32       // scatter-gather I/O 的最大 kvec 數量
-#define TIMEOUT_MS 15000  // 連線後 15sec 未發送資料，會把連線關掉
+#define MAX_KVEC 32             // scatter-gather I/O 的最大 kvec 數量
+#define TIMEOUT_MS 15000        // 連線後 15sec 未發送資料，會把連線關掉
 #define CACHE_TIMEOUT_MS 60000  // cache 超過60秒未被訪問，就將其清除
 
 // http compress
 #define COMPRESS_ALGORITHM "deflate"
 
 // 建立 hash table
-DEFINE_HASHTABLE(ht, 8);  // 建立 256(2^8) 個 bucket，以利快速搜尋
-spinlock_t hash_lock;     // 建立 spinlock，避免同時寫入 hash table
+DEFINE_HASHTABLE(ht, 8);            // 建立 256(2^8) 個 bucket，以利快速搜尋
+static DEFINE_SPINLOCK(hash_lock);  // 建立 spinlock，避免同時寫入 hash table
 
 #define HTTP_RESPONSE_200_DUMMY                               \
     ""                                                        \
@@ -113,6 +113,8 @@ typedef int (*timer_callback)(void *object);
 typedef struct {
     size_t key;               // expired time
     size_t pos;               // 在heap中的位置
+    size_t timeout;           // 每次 refresh 要往後延多久
+    void **owner;             // 指向 http_request->timer_node
     timer_callback callback;  // 關閉 socket 的 function
     void *object;             // 對應的 http_request
 } timer_node_t;
@@ -147,6 +149,7 @@ static bool prio_queue_init(prio_queue_t *q,
     atomic_set(&q->nalloc, 0);
     atomic_set(&q->size, size + 1);
     q->comp = comp;
+    spin_lock_init(&q->lock);
     return true;
 }
 // =================================================
@@ -209,15 +212,37 @@ static int http_server_send(struct socket *sock, const char *buf, size_t size)
 static int http_server_send2(struct socket *sock, struct kvec *vec, int vlen)
 {
     struct msghdr msg = {0};
-    size_t total = 0;
-    for (int i = 0; i < vlen; i++) {
+    size_t total = 0, done = 0;
+
+    for (int i = 0; i < vlen; i++)
         total += vec[i].iov_len;
+
+    while (done < total) {
+        int ret = kernel_sendmsg(sock, &msg, vec, vlen, total - done);
+        if (ret <= 0) {
+            pr_err("send error: %d\n", ret);
+            return ret ? ret : -EIO;
+        }
+        done += ret;
+
+        /* 跳過已經完整送出的 kvec */
+        while (vlen > 0 && ret >= vec->iov_len) {
+            ret -= vec->iov_len;
+            vec++;
+            vlen--;
+        }
+
+        /* 送到一半的那段，update */
+        if (vlen > 0) {
+            vec->iov_base = (char *) vec->iov_base + ret;
+            vec->iov_len -= ret;
+        }
     }
-    return kernel_sendmsg(sock, &msg, vec, vlen, total);
+    return done;
 }
 
 // function prototype
-static bool handle_directory(struct http_request *request);
+static void handle_directory(struct http_request *request);
 static bool tracedir(struct dir_context *dir_context,
                      const char *name,
                      int namelen,
@@ -235,7 +260,7 @@ static bool http_add_timer(void *object,
 static int shutdown_socket(void *http_req);
 static void send_all_buffers(struct socket *sock, struct list_head *head);
 static int remove_key_from_hashtable(void *hash_cnt);
-static void cache_timer_refresh(struct hash_content *content);
+static void timer_refresh(void **curr);
 
 // 處理 response
 static int http_server_response(struct http_request *request, int keep_alive)
@@ -351,6 +376,7 @@ static void http_server_worker(struct work_struct *work)
             }
             goto out_free_buf;
         }
+        timer_refresh((void **) &worker->timer_node);
         http_parser_execute(&parser, &setting, buf, ret);
         if (worker->complete && !http_should_keep_alive(&parser))
             goto out_free_buf;
@@ -416,8 +442,7 @@ int http_server_daemon(void *arg)
         current_time_update();
         handle_expired_timers();
 
-        int err = kernel_accept(param->listen_socket, &socket,
-                                SOCK_NONBLOCK);  // non-blocking
+        int err = kernel_accept(param->listen_socket, &socket, 0);
 
         if (err < 0) {
             if (signal_pending(current))
@@ -545,7 +570,7 @@ static struct list_head *find_cache(char *url)
         // cppcheck-suppress uninitvar
         if (strcmp(curr->request, url) == 0) {
             res = curr->head;
-            cache_timer_refresh(curr);
+            timer_refresh(&curr->timer_node);
             break;
         }
     }
@@ -639,7 +664,7 @@ static void free_cache_list(struct list_head *cache_list)
     kfree(cache_list);
 }
 
-static bool handle_directory(struct http_request *request)
+static void handle_directory(struct http_request *request)
 {
     struct file *fp;
     char pwd[PATH_SIZE] = {0};
@@ -650,7 +675,7 @@ static bool handle_directory(struct http_request *request)
     if (curr_cache) {
         send_all_buffers(request->socket, curr_cache);
         // kernel_sock_shutdown(request->socket, SHUT_RDWR);
-        return true;
+        return;
     }
 
     catstr(pwd, daemon_list.dir_path, request->request_url);
@@ -660,7 +685,7 @@ static bool handle_directory(struct http_request *request)
                          http_status_str(HTTP_STATUS_NOT_FOUND), "text/plain",
                          13, "Close");
         send_http_content(request->socket, "404 Not Found");
-        return false;
+        return;
     }
 
     if (S_ISDIR(
@@ -747,7 +772,7 @@ static bool handle_directory(struct http_request *request)
 
 
     filp_close(fp, NULL);
-    return true;
+    return;
 }
 
 // MIME
@@ -776,7 +801,7 @@ static void send_all_buffers(struct socket *sock, struct list_head *head)
     int vlen = 0;
 
     list_for_each_entry (curr, head, cache) {
-        vec[vlen].iov_base = curr->buf;  // 指向要傳送的資料，資料的起點
+        vec[vlen].iov_base = curr->buf;         // 指向要傳送的資料，資料的起點
         vec[vlen].iov_len = strlen(curr->buf);  // 資料長度
         vlen++;
         if (vlen == MAX_KVEC) {
@@ -791,7 +816,7 @@ static void send_all_buffers(struct socket *sock, struct list_head *head)
 }
 // ==============================================================
 
-// ================= scatter-gather I/O =========================
+// ======================= timer ================================
 static void current_time_update(void)
 {
     atomic64_set(&current_msec, ktime_to_ms(ktime_get()));
@@ -876,20 +901,16 @@ static void prio_queue_insert(prio_queue_t *timer, timer_node_t *node)
     heap_swim(timer, n);
 }
 
-static void cache_timer_refresh(struct hash_content *content)
+static void timer_refresh(void **curr)
 {
-    timer_node_t *node = READ_ONCE(content->timer_node);
-    if (!node)
-        return;
-
+    timer_node_t *node = NULL;
     current_time_update();
     spin_lock(&timer.lock);
-    size_t pos = node->pos;
+    node = *curr;
 
-    if (pos >= 1 && pos <= atomic_read(&timer.nalloc) &&
-        timer.priv[pos] == node) {
-        node->key = atomic64_read(&current_msec) + CACHE_TIMEOUT_MS;
-        arrange_heap(&timer, pos);
+    if (node) {
+        node->key = atomic64_read(&current_msec) + node->timeout;
+        arrange_heap(&timer, node->pos);
     }
     spin_unlock(&timer.lock);
 }
@@ -906,6 +927,7 @@ static bool http_add_timer(void *object,
 
     current_time_update();
     node->key = atomic64_read(&current_msec) + timeout;
+    node->timeout = timeout;
     node->pos = atomic_read(&timer.nalloc) + 1;
     node->callback = cb;
     node->object = object;
@@ -913,10 +935,12 @@ static bool http_add_timer(void *object,
     if (is_socket == false) {
         struct hash_content *content = (struct hash_content *) object;
         content->timer_node = node;
+        node->owner = &content->timer_node;
         pr_info("Added timer for key %s\n", content->request);
     } else {
         struct http_request *req = (struct http_request *) object;
         req->timer_node = node;
+        node->owner = (void **) &req->timer_node;
         pr_info("Added timer for socket\n");
     }
 
@@ -951,6 +975,9 @@ static void handle_expired_timers(void)
             return;
         }
         prio_queue_delmin(&timer);
+        if (node->owner) {
+            *node->owner = NULL;
+        }
         spin_unlock(&timer.lock);
         if (node->callback)
             node->callback(node->object);
@@ -973,52 +1000,23 @@ static int shutdown_socket(void *http_req)
 static int remove_key_from_hashtable(void *hash_cnt)
 {
     struct hash_content *target = (struct hash_content *) hash_cnt;
-    struct hash_content *now = NULL;
-    struct cache_content *cache_entry, *tmp;
 
-    // 找出 key
-    char *request_url = target->request;
-    u32 original_key = jhash(request_url, strlen(request_url), 0);
-    u8 key = (u8) (original_key);
-
-    rcu_read_lock();
-    hash_for_each_possible_rcu(ht, now, node, key)
-    {
-        char *now_request_url = now->request;
-        if (strcmp(request_url, now_request_url) == 0) {
-            pr_info("Removing key %s from hash table\n", request_url);
-
-            // delete hash_content from hash table
-            spin_lock(&hash_lock);
-            if (!hash_hashed(&now->node)) {
-                spin_unlock(&hash_lock);
-                rcu_read_unlock();
-                pr_info("Key already removed");
-                return 0;
-            }
-            hash_del_rcu(&now->node);
-            spin_unlock(&hash_lock);
-
-            // 等待所有RCU讀取結束
-            rcu_read_unlock();
-            synchronize_rcu();
-
-            // 釋放 cache list 每個 buffer
-            list_for_each_entry_safe (cache_entry, tmp, now->head, cache) {
-                list_del(&cache_entry->cache);
-                kfree(cache_entry);
-            }
-
-            // release
-            free_cache_list(now->head);
-            pr_info("Key removed");
-            kfree(now->request);
-            kfree(now);
-
-            return 1;
-        }
+    spin_lock(&hash_lock);
+    if (!hash_hashed(&target->node)) {  // 已經被刪過
+        spin_unlock(&hash_lock);
+        return 0;
     }
-    rcu_read_unlock();
+    hash_del_rcu(&target->node);
+    spin_unlock(&hash_lock);
+
+    // 等待所有RCU讀取結束
+    synchronize_rcu();
+
+    // release
+    free_cache_list(target->head);
+    pr_info("Key removed\n");
+    kfree(target->request);
+    kfree(target);
     return 1;
 }
 // ==============================================================
